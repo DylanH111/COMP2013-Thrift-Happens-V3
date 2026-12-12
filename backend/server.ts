@@ -1,5 +1,9 @@
 //Backend server to serve Mongo DB
 //imports
+import { authenticateUser, requireAdmin } from "./middleware/authMiddleware";
+import User from "./models/user";
+import bcrypt from "bcrypt";
+import jwt from "jsonwebtoken";
 import express, { urlencoded, type Express } from "express";
 import mongoose from "mongoose";
 import cors from "cors";
@@ -9,14 +13,14 @@ import { request } from "node:http";
 
 const server: Express = express();
 const port: number = 3000;
-const { MONGO_URI } = process.env;
+const { MONGO_URI, JWT_SECRET } = process.env;
 
 server.use(express.urlencoded({ extended: true }));
 server.use(express.json());
 server.use(cors());
 
-if (!MONGO_URI) {
-  throw new Error("MONGO_URI is not found in .env file");
+if (!MONGO_URI || !JWT_SECRET) {
+  throw new Error("Missing MONGO_URI or JWT_SECRET.");
 }
 
 mongoose
@@ -32,6 +36,76 @@ server.get("/", (request, response) => {
   response.send("Server Live");
 });
 
+server.post("/register", async (request, response) => {
+  const { username, password } = request.body;
+
+  try {
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    const newUser = new User({
+      username,
+      password: hashedPassword,
+      role: "customer",
+    });
+
+    await newUser.save();
+
+    response
+      .status(200)
+      .send({ message: `User ${username} is successfully created` });
+  } catch (error) {
+    if (
+      error instanceof mongoose.mongo.MongoServerError &&
+      error.code === 11000
+    ) {
+      return response.status(409).json({
+        message: "That username already exists. Please choose another.",
+      });
+    }
+
+    console.error(error);
+    return response.status(500).json({
+      message: "Unable to register. Please try again.",
+    });
+  }
+});
+
+server.post("/login", async (request, response) => {
+  const { username, password } = request.body;
+
+  try {
+    const loginUser = await User.findOne({ username });
+
+    if (!loginUser) {
+      return response.status(400).send({ message: "Username not found" });
+    }
+
+    const matchPassword = await bcrypt.compare(
+      password,
+      loginUser.password
+    );
+
+    if (!matchPassword) {
+      return response
+        .status(400)
+        .send({ message: "Incorrect username or password" });
+    }
+
+    const jwtToken = jwt.sign(
+      { id: loginUser._id, username, role: loginUser.role },
+      JWT_SECRET,
+      { expiresIn: "1h" }
+    );
+
+    return response
+      .status(200)
+      .send({ message: "User authenticated", token: jwtToken });
+  } catch (error) {
+    console.log(error);
+    response.status(500).send(error);
+  }
+});
+
 server.get("/data", async (request, response) => {
   try {
     await ClothesItem.find().then((data) => response.status(200).send(data));
@@ -41,7 +115,7 @@ server.get("/data", async (request, response) => {
   }
 });
 
-server.post("/data", async (request, response) => {
+server.post("/data", authenticateUser, requireAdmin, async (request, response) => {
   const {
     id,
     name,
@@ -79,7 +153,7 @@ server.post("/data", async (request, response) => {
   }
 });
 
-server.delete("/data/:id", async (request, response) => {
+server.delete("/data/:id", authenticateUser, requireAdmin, async (request, response) => {
   const id = Number(request.params.id);
   try {
     const deletedItem = await ClothesItem.findOneAndDelete({ id });
@@ -97,7 +171,7 @@ server.delete("/data/:id", async (request, response) => {
   }
 });
 
-server.patch("/data/:id", async (request, response) => {
+server.patch("/data/:id", authenticateUser, requireAdmin, async (request, response) => {
   const id = Number(request.params.id);
   const { clothesArticle } = request.body;
   try {
